@@ -1,3 +1,12 @@
+> 覆盖到仓库的 `.github/workflows/flutter-build.yml`
+>
+> 相对原文件的改动：
+> 1. **修复签名步骤**（核心）——secret 改用 env 传参、base64 先清洗再解码、加 keytool 自检、加空值守卫
+> 2. key.properties 改用 printf 写入，密码含 `$` `"` `\` 也不会被 shell 解释
+> 3. 删除 iOS job（`--no-codesign` 出来的 ipa 装不了真机，macos runner 还特别慢）
+> 4. `setup-java` v4 → v5，消除 Node20 弃用警告
+> 5. 加 `timeout-minutes`，防止卡死占额度
+
 name: Flutter Build and Release
 
 on:
@@ -10,24 +19,17 @@ env:
   JAVA_VERSION: "17"
 
 jobs:
-  build:
-    name: Build (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: android
-          - os: macos-latest
-            platform: ios
+  build-android:
+    name: Build Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Java (Android only)
-        if: matrix.platform == 'android'
-        uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: ${{ env.JAVA_VERSION }}
@@ -43,13 +45,6 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Toolchain versions (iOS only)
-        if: matrix.platform == 'ios'
-        run: |
-          flutter --version
-          xcodebuild -version
-          pod --version || true
-
       - name: Install dependencies
         run: flutter pub get
 
@@ -60,32 +55,52 @@ jobs:
           echo "APP_VERSION=$VERSION" >> $GITHUB_OUTPUT
           echo "Using app version: $VERSION"
 
-      - name: Setup Android signing (Android only)
-        if: matrix.platform == 'android'
+      # ================= 签名：本次失败的核心修复 =================
+      - name: Setup Android signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/anerycoft.jks
-          echo "storePassword=${{ secrets.STORE_PASSWORD }}" > android/key.properties
-          echo "keyPassword=${{ secrets.KEY_PASSWORD }}" >> android/key.properties
-          echo "keyAlias=${{ secrets.KEY_ALIAS }}" >> android/key.properties
-          echo "storeFile=../anerycoft.jks" >> android/key.properties
+          set -euo pipefail
 
-      - name: Align deployment target (iOS only)
-        if: matrix.platform == 'ios'
-        working-directory: ios
-        run: |
-          sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g" \
-            Runner.xcodeproj/project.pbxproj
+          # 1) 守卫：任何一项为空都直接给出人话错误，而不是拖到 assembleRelease 才炸
+          for v in KEYSTORE_BASE64 STORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Secret '$v' 为空或未配置。请到 Settings → Secrets and variables → Actions 补上。"
+              exit 1
+            fi
+          done
+
+          # 2) tr 清掉所有空白、制表符、CR、LF，再做 base64 解码
+          #    这一步是修复 "Tag number over 30" 的关键：
+          #    带 \r 的 base64 会让 GNU base64 输出错位的二进制，密钥库结构随之损坏
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 -d > android/anerycoft.jks
+
+          echo "keystore 大小: $(stat -c%s android/anerycoft.jks) 字节"
+          if [ "$(stat -c%s android/anerycoft.jks)" -lt 1000 ]; then
+            echo "::error::解码后的密钥库只有 $(stat -c%s android/anerycoft.jks) 字节，几乎可以断定 KEYSTORE_BASE64 内容不是合法 base64。"
+            exit 1
+          fi
+
+          # 3) key.properties 用 printf 写，密码里的 $ " \ 不会被二次解释
+          {
+            printf 'storePassword=%s\n' "$STORE_PASSWORD"
+            printf 'keyPassword=%s\n'   "$KEY_PASSWORD"
+            printf 'keyAlias=%s\n'      "$KEY_ALIAS"
+            printf 'storeFile=../anerycoft.jks\n'
+          } > android/key.properties
+          echo "----- key.properties（密码已隐藏）-----"
+          sed 's/Password=.*/Password=***/' android/key.properties
+
+          # 4) 自检：别名能不能读出来。这一步就地验证，过了就不会再出现 KeytoolException
+          keytool -list -keystore android/anerycoft.jks -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS"
 
       - name: Build Android APK (split-per-abi)
-        if: matrix.platform == 'android'
         run: flutter build apk --release --split-per-abi
 
-      - name: Build iOS release (no codesign)
-        if: matrix.platform == 'ios'
-        run: flutter build ios --release --no-codesign
-
       - name: Rename APKs
-        if: matrix.platform == 'android'
         run: |
           VERSION="${{ steps.version.outputs.APP_VERSION }}"
           cd build/app/outputs/flutter-apk
@@ -95,44 +110,23 @@ jobs:
           done
           ls -l
 
-      - name: Package unsigned IPA
-        if: matrix.platform == 'ios'
-        run: |
-          set -euo pipefail
-          VERSION="${{ steps.version.outputs.APP_VERSION }}"
-          APP="build/ios/iphoneos/Runner.app"
-          rm -rf Payload && mkdir Payload
-          cp -R "$APP" Payload/
-          zip -qry "CourseHelper_${VERSION}_unsigned.ipa" Payload
-          ls -lh "CourseHelper_${VERSION}_unsigned.ipa"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
-
       - name: Upload Android artifacts
-        if: matrix.platform == 'android'
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
           path: build/app/outputs/flutter-apk/CourseHelper_*.apk
           if-no-files-found: error
-
-      - name: Upload iOS artifacts
-        if: matrix.platform == 'ios'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-ipa
-          path: CourseHelper_*_unsigned.ipa
-          if-no-files-found: error
           retention-days: 30
 
   release:
     name: Create GitHub Release
-    needs: build
+    needs: build-android
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -159,11 +153,9 @@ jobs:
           echo "EOF" >> $GITHUB_ENV
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
-          files: |
-            release-assets/android-apk/*.apk
-            release-assets/ios-ipa/*.ipa
+          files: release-assets/android-apk/*.apk
           name: Release ${{ steps.get_version.outputs.VERSION }}
           tag_name: ${{ steps.get_version.outputs.VERSION }}
           body: ${{ env.TAG_MSG }}
